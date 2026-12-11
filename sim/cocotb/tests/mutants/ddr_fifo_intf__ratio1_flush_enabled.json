@@ -1,0 +1,4 @@
+{
+  "before": "  constant C_FLUSH_EN              : boolean := C_MSGS_PER_WORD > 1;\n",
+  "after": "  -- DDR-T2.26 mutant: the idle flush stays enabled at ratio 1, as before the fix.\n  constant C_FLUSH_EN              : boolean := true;\n"
+}

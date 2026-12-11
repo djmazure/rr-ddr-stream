@@ -1,0 +1,4 @@
+{
+  "before": "        fifo_data_cnt_s1_r <= fifoDataCnt-1; -- One word means one burst, and one burst is LEN=0, hence -1.",
+  "after": "        fifo_data_cnt_s1_r <= fifoDataCnt;   -- DDR-P3.52 MUTANT: the -1 is removed, every burst is one beat longer than the words latched"
+}

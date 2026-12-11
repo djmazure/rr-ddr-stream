@@ -1,0 +1,4 @@
+{
+  "before": "    pad_event_din <= std_logic_vector(real_wr_count_r + 1) &\n                     std_logic_vector(to_unsigned(0, C_PAD_COUNT_W) - partial_eff)\n                     when wr_land = '1' else",
+  "after": "    -- DDR-P3.52 mutant: strip one extra message only on the nearly full trigger with a landing write.\n    -- Preserve the write count, real writes, actual padding and all FIFO handshakes.\n    pad_event_din <= std_logic_vector(real_wr_count_r + 1) &\n                     std_logic_vector(to_unsigned(0, C_PAD_COUNT_W) - partial_eff + 1)\n                     when wr_land = '1' and prog_full = '1' else\n                     std_logic_vector(real_wr_count_r + 1) &\n                     std_logic_vector(to_unsigned(0, C_PAD_COUNT_W) - partial_eff)\n                     when wr_land = '1' else"
+}

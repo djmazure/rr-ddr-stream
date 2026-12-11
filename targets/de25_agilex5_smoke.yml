@@ -1,0 +1,67 @@
+# DE25-Standard (Agilex 5) synth-smoke target — Quartus Prime PRO / ddr_stream_avmm TOP.
+#
+# Phase-0/1 scaffold for the TerASIC DE25-Standard bring-up (Agilex 5 SoC,
+# A5ED013BB32AE4SCS). This is the Agilex-5 sibling of targets/quartus_smoke.yml
+# (Arria 10 / Std): same AVMM datapath (ddr_stream_avmm — the Phase-2 DE25
+# datapath), same xpm-free source list (Quartus rejects `library xpm` at analyse
+# time), retargeted to Agilex 5 on the Quartus Prime PRO install.
+#
+# What this scaffold proves (synth-only — no board pins / SDC / bitstream yet):
+#   - the Quartus Prime Pro 25.3.1 toolchain at /opt/altera_pro/25.3 drives `rr`
+#   - Agilex 5 (A5ED013BB32AE4SCS) is recognised + synthesises the AVMM datapath
+#   - Agilex 5 license entitlement resolves at compile (base-tool / AUTH;
+#     get_family_list is EMPTY → exercises the RTL-P3.663 empty-list→warn→proceed
+#     branch on real silicon, which the Arria-10 per-family license never hit)
+#
+# Use:
+#   rr target set de25_agilex5_smoke && rr synth run
+#
+# Board: DE25-Standard. DDR4 = 1 GB / 32-bit / no-ECC / DDR4-2400, 150 MHz refclk
+# (U17), driven from the HPS (control plane). Pinout/refclk/part facts are
+# reference-only from the DE25 System CD golden_top GHRD — NEVER copy its project
+# structure (PetaLinux/vendor-TCL flow is the thing rr replaces). Board-pinout
+# registry + SDC + bitstream land in the next phase; this gate is synth-only.
+
+project:
+  name: rr_ddr_stream_de25_agilex5
+  top_module: ddr_stream_avmm
+  output_dir: out/de25_agilex5_smoke
+
+hardware:
+  vendor: altera
+  part: "A5ED013BB32AE4SCS"   # matches the revD golden_top.qsf + boards/de25-standard (was SR1 — Phase-0 note; manual cites both, SCS is authoritative). Same density → synth footprint unchanged.
+  language: vhdl
+  platform: default
+  family: "Agilex 5"
+  edition: pro
+  tool_path: /opt/altera_pro/25.3
+
+build_options:
+  tool_version: "25.3"
+  # RR--P3.6: synth-verify the 32/512 width combo on Quartus.
+  generics:
+    user_data_width_g: 32
+    ddr_data_width_g:  512
+
+# Sources come from the resolver (DDR-P3.46). It walks paths.sources from
+# ddr_stream_avmm and places the rtl/ units, including the Intel
+# rr_fifo_*_xpm_body_stub bodies, in library `rr`, and the open-logic packages
+# in `olo`. The Xilinx `library xpm` bodies are never selected, and Quartus Pro
+# gets the `-library rr` it requires (Error 13785 otherwise). Queue job
+# a31ec75d0882 (2026-10-20): 29 VHDL_FILE entries, 17 rr + 12 olo + 0 work,
+# synthesis successful. Before DDR-P3.46 this was a hand-listed sources.syn plus
+# sources.libraries.rr pair; RTL-P3.672 (closed) made that pair unnecessary.
+#
+# `rr synth run` does not clear the generated .qsf. If you change the source or
+# library layout, delete out/de25_agilex5_smoke first, or stale `-library work`
+# entries cause `Error (16169): ambiguous entity binding`.
+paths:
+  sources:
+    - rtl
+    - libs
+
+packages:
+  open-logic/olo_base_fifo_sync: ^4.4.1
+  open-logic/olo_base_fifo_async: ^4.4.1
+  open-logic/olo_base_wconv_n2xn: ^4.4.1
+  open-logic/olo_base_wconv_xn2n: ^4.4.1

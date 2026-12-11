@@ -1,0 +1,516 @@
+# rr_ddr_stream — Behavioural contract (boundary-only)
+#
+# WHAT ddr_stream_axi promises its consumers, observed at the IP boundary
+# defined by `hdl_file` + `port_contract`. Every REQ here MUST be testable from
+# a cocotb harness that only drives or observes the FLAT wrapper's ports — no
+# whitebox probing of internal sub-modules (ptr_mgr, uploader, burstw_setter,
+# axi4w …). Sub-block invariants live as inline directives in the RTL, not here.
+#
+# ── Mapping rule ─────────────────────────────────────────────────────────
+# Each `id` is referenced by ≥1 cocotb test in sim/cocotb/tests/ via
+# @requires("DDR-REQ-N"). `rr sim coverage-map` enforces the mapping and that
+# the test body references at least one backticked signal named in the desc —
+# so port/signal names are always backticked here.
+#
+# kind: behavioral — positive contract (this MUST happen)
+#       negative   — explicit non-behavior (this MUST NOT happen)
+
+ip: rr_ddr_stream
+version: 0.2
+
+# Contract-check points at the FLAT-AXI wrapper, not the record-typed top
+# entity: the wrapper unfolds t_axi4_h2c_bus / t_axi4_c2h_bus into per-signal
+# ports (M_AXI_AWADDR / M_AXI_AWLEN / …) the master-bundle detector recognises.
+hdl_file: sim/tb/wrappers/wrapper_ddr_stream_axi.vhd
+
+port_contract:
+  slaves: []
+  masters:
+    - { name: M_AXI, protocol: axi4 }
+  scalars:
+    - { name: S_AXIS_DATA,     dir: in,  width: G_USER_DATA_WIDTH }
+    - { name: S_AXIS_VALID,    dir: in,  width: 1 }
+    - { name: S_AXIS_READY,    dir: out, width: 1 }
+    - { name: M_AXIS_DATA,     dir: out, width: G_USER_DATA_WIDTH }
+    - { name: M_AXIS_VALID,    dir: out, width: 1 }
+    - { name: M_AXIS_READY,    dir: in,  width: 1 }
+    - { name: CSR_WR_BASE_ADDR, dir: in, width: G_DDR_ADDR_WIDTH }
+    - { name: CSR_WR_BASE_LOAD, dir: in, width: 1 }
+    - { name: CSR_RD_BASE_ADDR, dir: in, width: G_DDR_ADDR_WIDTH }
+    - { name: CSR_RD_BASE_LOAD, dir: in, width: 1 }
+    - { name: CSR_RD_PTR_ADDR,  dir: in, width: G_DDR_ADDR_WIDTH }
+    - { name: CSR_RD_PTR_LOAD,  dir: in, width: 1 }
+    - { name: WRITE_IDLE,       dir: out, width: 1 }
+    - { name: READ_IDLE,        dir: out, width: 1 }
+    - { name: WR_COMMIT_ADDR,   dir: out, width: G_DDR_ADDR_WIDTH }
+    - { name: DDR_CSR,          dir: out, type: fifo_csr_t }
+  clocks:
+    # NB: `domain`/`role` on clocks were removed in requirements schema v1
+    # (rr ip contract migrate). The sys/ddr split is documented on the
+    # resets below and in the REQ prose; the schema tracks only the names.
+    - { name: CLK_SYS }
+    - { name: CLK_DDR }
+  resets:
+    - { name: RST_SYS, polarity: active_high, domain: sys }
+    - { name: RST_DDR, polarity: active_high, domain: ddr }
+
+parameters:
+  - { name: G_AXI_ID,             default: 0,    desc: "AXI4 master ID written on every AW/AR" }
+  - { name: G_FIFO_DEPTH,         default: 9,    desc: "log2 of front-end FIFO word count (2^9 = 512 words)" }
+  - { name: G_USER_DATA_WIDTH,    default: 32,   desc: "User-facing AXI-Stream data width in bits" }
+  - { name: G_DDR_DATA_WIDTH,     default: 128,  desc: "AXI4 / DDR bus data width in bits" }
+  - { name: G_DDR_ADDR_WIDTH,     default: 32,   desc: "AXI4 / DDR bus address width in bits" }
+  - { name: G_DDR_BASE_ADDR,      default: 0,    desc: "Unsigned 32-bit reset base address; the full 0x00000000..0xffffffff domain is legal" }
+  - { name: G_BUFFER_WIDTH,       default: 31,   desc: "log2 of DRAM-ring byte capacity (2^31 = 2 GiB)" }
+  - { name: G_ENABLE_WRITE_PLANE, default: true, desc: "Elaborate the write (uploader) plane; false ties s_axis_ready low" }
+  - { name: G_ENABLE_READ_PLANE,  default: true, desc: "Elaborate the read (downloader) plane; false ties m_axis_valid low and hands ring drain to the software read pointer (CSR_RD_PTR_*)" }
+
+# Supported width ratios C_MSGS_PER_WORD = G_DDR_DATA_WIDTH / G_USER_DATA_WIDTH (a power of two).
+# Ratio 1 (equal widths) is supported from DDR-T2.26: no word is ever partial, so the idle flush is disabled.
+generic_domain:
+  legal:
+    - {G_USER_DATA_WIDTH: 128, G_DDR_DATA_WIDTH: 128}   # ratio 1 (DDR-T2.26)
+    - {G_USER_DATA_WIDTH: 64,  G_DDR_DATA_WIDTH: 64}    # ratio 1 (DDR-T2.26)
+    - {G_USER_DATA_WIDTH: 32,  G_DDR_DATA_WIDTH: 64}    # ratio 2 (ddr_stream_fic)
+    - {G_USER_DATA_WIDTH: 32,  G_DDR_DATA_WIDTH: 128}   # ratio 4 (default)
+    - {G_USER_DATA_WIDTH: 32,  G_DDR_DATA_WIDTH: 256}   # ratio 8
+  wrappers:
+    - wrapper_ddr_stream_axi
+
+functional_contract:
+
+  # ── Core stream contract ─────────────────────────────────────────────
+  - id: DDR-REQ-001
+    kind: behavioral
+    desc: >-
+      End-to-end round-trip: N consecutive `S_AXIS_DATA` values accepted on
+      `CLK_SYS` (`S_AXIS_VALID`=1 & `S_AXIS_READY`=1), after the IP commits them
+      to DDR, are returned on `M_AXIS_DATA` (`M_AXIS_VALID`=1) in the same FIFO
+      order regardless of the AXI4 memory model's burst shape or latency. What
+      the consecutive-values test shows is this ordering and equality for
+      back-to-back writes. It does not cover writes timed against the idle
+      flush; loss, duplication and zero messages there are DDR-REQ-FLUSH-3.
+
+  - id: DDR-REQ-002
+    kind: behavioral
+    desc: >-
+      When the DRAM ring (2^`G_BUFFER_WIDTH` bytes) fills, the IP applies
+      back-pressure (`S_AXIS_READY` deasserts) and further ingress does NOT
+      corrupt previously-committed ring state. Writes resume cleanly once space
+      is freed (a consumer advances the read side).
+
+  - id: DDR-REQ-003
+    kind: negative
+    desc: >-
+      UPLOAD FIFO FULL BACK-PRESSURE (DDR-P3.52). While the write path's upload
+      FIFO reports full to the producer (2^`G_FIFO_DEPTH` DDR words, or an idle
+      flush owns its write port), at most 2 messages are accepted
+      (`S_AXIS_VALID`=1 & `S_AXIS_READY`=1): the 2-deep ingress skid, whose
+      `S_AXIS_READY` is registered. With `S_AXIS_VALID` held high, `S_AXIS_READY`
+      is low on every cycle of that interval after the first two. No message
+      accepted around the full edge is lost or duplicated: `M_AXIS_DATA` returns
+      the accepted sequence. The FIFO's prog-full threshold
+      (C_FIFO_PROG_FULL_THRES) is not a back-pressure point: below full,
+      `S_AXIS_READY` stays high.
+
+  # ── M_AXI master AXI4 protocol contract ──────────────────────────────
+  - id: DDR-REQ-200
+    kind: behavioral
+    desc: >-
+      Every write burst drives `M_AXI_AWADDR` equal to the current write-head
+      DRAM address inside the configured ring and `M_AXI_AWSIZE` encoding
+      `G_DDR_DATA_WIDTH`/8 bytes per beat.
+
+  - id: DDR-REQ-203
+    kind: negative
+    desc: >-
+      No write burst on M_AXI crosses a 4 KiB boundary: (`M_AXI_AWADDR` mod
+      4096) + (`M_AXI_AWLEN`+1)*(1<<`M_AXI_AWSIZE`) ≤ 4096 (AMBA AXI4 §A3.4.1).
+    spec:
+      - "AMBA AXI4 (ARM IHI 0022H) §A3.4.1 — a burst must not cross a 4 KiB address boundary"
+
+  - id: DDR-REQ-205
+    kind: behavioral
+    desc: >-
+      INPUT DOMAIN — STATIC BASE ADDRESS. `G_DDR_BASE_ADDR` accepts every
+      unsigned 32-bit value, including the upper half 0x80000000..0xffffffff,
+      and both the AXI and AVMM top-level wrappers elaborate with that value.
+      The generic must not be constrained by the implementation-defined VHDL
+      INTEGER range; a 32-bit-INTEGER tool therefore accepts 0x80000000 as a
+      `G_DDR_BASE_ADDR` even though it rejects that value as an INTEGER.
+
+  - id: DDR-REQ-204
+    kind: negative
+    desc: >-
+      With `G_MAX_BURST_LEN`=16 (the AXI3 / Zynq-7 S_AXI_HP target) no write
+      burst on M_AXI exceeds 16 beats: every accepted `M_AXI_AWLEN` ≤ 15. At the
+      AXI4 default (`G_MAX_BURST_LEN`=256) the ring DOES emit `M_AXI_AWLEN`>15
+      under DDR-cadence back-pressure — that >16-beat region is AXI3-illegal and
+      is exactly what the clamp removes (VFIFO-T2.6 / IDP-T2.5).
+
+  - id: DDR-REQ-212
+    kind: negative
+    desc: >-
+      WRITE-BURST SIZING AGAINST THE BURST-START WAIT (DDR-P3.52). The uploader
+      starts a write burst when its FIFO holds more than C_MIN_BURST (15) DDR
+      words, or after C_MIN_BURST `CLK_DDR` cycles with fewer, and latches the
+      FIFO word count for `M_AXI_AWLEN` on the cycle after the start. A DDR word
+      of accepted `S_AXIS_DATA` may reach that FIFO on any `CLK_DDR` cycle
+      relative to the wait: wait cycle 14, the start cycle (15), the latch cycle
+      and the cycle after it. No write burst has `M_AXI_AWLEN`+1 above the words
+      the FIFO held at its latch. The `M_AXI_WVALID` & `M_AXI_WREADY` beats and
+      the sum of `M_AXI_AWLEN`+1 over all bursts equal the DDR words accepted,
+      `WR_COMMIT_ADDR` is that word count times `G_DDR_DATA_WIDTH`/8, and
+      `M_AXIS_DATA` returns exactly the accepted messages, in order.
+
+  - id: DDR-REQ-206
+    kind: negative
+    desc: >-
+      POLARFIRE SOC FIC BURST CAP CONFORMANCE (DDR-P2.15). On the Microchip
+      backend (`ddr_stream_fic` / `wrapper_ddr_stream_fic`), no write burst on
+      M_AXI exceeds 64 beats (`C_PFSOC_FIC_MAX_BURST`): every accepted
+      `M_AXI_AWLEN` ≤ 63. Under DDR-cadence back-pressure, bursts remain capped
+      to at most 64 beats even when `G_MAX_BURST_LEN` defaults to or is set to
+      256, honours the `C_PFSOC_FIC_MAX_BURST` constant, and prevents AXI3-class
+      illegal burst lengths from reaching the PolarFire SoC FIC target port.
+
+  - id: DDR-REQ-207
+    kind: behavioral
+    desc: >-
+      CORE-SIDE CONTRACT INSTRUMENTATION (DS-T1.13 / DDR-P2.15). The Microchip
+      PolarFire SoC backend exposes the identical core-side contract as the AXI
+      master: write-plane arming deasserts `DDR_CSR` `chip_empty` upon ingress;
+      `WR_COMMIT_ADDR` advances and wraps on ring boundary; `WRITE_IDLE` and
+      `READ_IDLE` signal active status; `VERSION` stamps the IP version;
+      `DBG_RESET_STATUS` reports active chip-select status; and `DDR_CSR`
+      telemetry counters (`fifoCnt`, `fifoFullCnt`, `fifoEmptyCnt`) track ring
+      occupancy and backpressure.
+
+  - id: DDR-REQ-208
+    kind: behavioral
+    desc: >-
+      PRODUCT GEOMETRY WRITE PATH (DS-T1.12 / DDR-P2.14). With write plane
+      enabled and read plane disabled (`G_ENABLE_READ_PLANE`=false), DDR base
+      `G_DDR_BASE_ADDR` in the upper 32-bit address space (≥ 0x8000_0000,
+      specifically 0xA0000000), 256-bit DDR data width (`G_DDR_DATA_WIDTH`=256),
+      burst cap `G_MAX_BURST_LEN`=16, and ring buffer window `G_BUFFER_WIDTH`=28,
+      ingress traffic accepted on `S_AXIS_DATA` (`S_AXIS_VALID`=1 and `S_AXIS_READY`=1)
+      with datalogger cadence (including short bursts, 1-word frames, and 0-word
+      FIFO empty edges) causes the uploader to issue write bursts on `M_AXI`
+      (`M_AXI_AWVALID` asserts with `M_AXI_AWADDR` within [base, base+2^`G_BUFFER_WIDTH`)),
+      `WRITE_IDLE` deasserts during active write operations, and the commit pointer
+      `WR_COMMIT_ADDR` advances past 0 upon write completion.
+
+  - id: DDR-REQ-210
+    kind: behavioral
+    desc: >-
+      The write pointer is a RING: `M_AXI_AWADDR` wraps from the top of the ring
+      window back to the base and never escapes [base, base+2^`G_BUFFER_WIDTH`),
+      sustaining writes across many wraps when the read side keeps freeing space.
+
+  - id: DDR-REQ-211
+    kind: negative
+    desc: >-
+      BASE-ADDRESS LOAD IS QUASI-STATIC (DDR-P2.29). A `CSR_WR_BASE_LOAD` pulse
+      sampled while `WRITE_IDLE`=0, or a `CSR_RD_BASE_LOAD` pulse sampled while
+      `READ_IDLE`=0, MUST NOT change the base: the in-flight buffer completes at
+      its old base with no `M_AXI_AWADDR` / `M_AXI_ARADDR` split across two bases,
+      and the host retries once both idle flags are high. INPUT DOMAIN: the host
+      loads `CSR_WR_BASE_ADDR` / `CSR_RD_BASE_ADDR` only while that plane holds
+      no data (after reset, or after the ring drained) and does not feed it until
+      the load has settled (32 `CLK_DDR` cycles). The base reaches `CLK_DDR`
+      through a per-bit two-flop capture with no handshake, so this protocol is
+      what keeps the multi-bit crossing from being sampled torn. The four
+      captures carry `-- rr-lint-disable-line RR-CDC-005` naming this REQ.
+
+  # ── Plane-elision contract (DDR-P1.1) ────────────────────────────────
+  - id: DDR-REQ-400
+    kind: negative
+    desc: >-
+      With `G_ENABLE_READ_PLANE`=false, `M_AXI_ARVALID` never asserts and
+      `M_AXIS_VALID` stays low / `READ_IDLE` stays high for the whole run,
+      regardless of `M_AXIS_READY` or write activity.
+
+  - id: DDR-REQ-401
+    kind: negative
+    desc: >-
+      With `G_ENABLE_WRITE_PLANE`=false, `M_AXI_AWVALID` / `M_AXI_WVALID` never
+      assert and `S_AXIS_READY` stays low / `WRITE_IDLE` stays high, regardless
+      of how `S_AXIS_VALID` is driven.
+
+  # ── Software-managed ring read pointer (DDR-P2.4 / DS-P2.59) ──────────
+  - id: DDR-REQ-500
+    kind: behavioral
+    desc: >-
+      With `G_ENABLE_READ_PLANE`=false (no HW downloader), a consumer that
+      drains DDR via its own master re-instates the SPSC drain by writing the
+      byte offset it has consumed up to (mod ring size) on `CSR_RD_PTR_ADDR`
+      with `CSR_RD_PTR_LOAD`=1. The IP frees the corresponding ring space so the
+      write pointer (`M_AXI_AWADDR`) keeps wrapping — sustained, lossless
+      operation past many rings. Same units as the commit pointer
+      (`wr_commit_addr_o`). The load is gated by the read bus being idle (always,
+      with the read plane elided), so it may be advanced at any time.
+
+  - id: DDR-REQ-501
+    kind: behavioral
+    desc: >-
+      Back-compatibility / opt-in: with `G_ENABLE_READ_PLANE`=false and the
+      software read pointer NEVER written (`CSR_RD_PTR_LOAD`=0), behaviour is
+      byte-identical to the legacy tied-low read pointer — the ring fills to the
+      top exactly once and then stalls (`M_AXI_AWADDR` reaches the last slot and
+      does not wrap again). `CSR_RD_PTR_ADDR` defaults to 0.
+
+  # ── Software-managed ring write pointer (DDR-P3.16) ──────────────────
+  # Symmetric mirror of DDR-REQ-500/501 on the write plane: lets a read-only
+  # integration (PS produces into DDR, no HW uploader) drive the source side.
+  - id: DDR-REQ-502
+    kind: behavioral
+    desc: >-
+      With `G_ENABLE_WRITE_PLANE`=false (no HW uploader), a producer that fills
+      DDR via its own master re-instates the SPSC source by writing the byte
+      offset it has produced up to (mod ring size) on `CSR_WR_PTR_ADDR` with
+      `CSR_WR_PTR_LOAD`=1. The IP presents the corresponding ring data so the HW
+      downloader's read pointer (`M_AXI_ARADDR`) keeps wrapping — sustained,
+      lossless reads past many rings. Same units as the commit pointer
+      (`wr_commit_addr_o`).
+
+  - id: DDR-REQ-503
+    kind: behavioral
+    desc: >-
+      Back-compatibility / opt-in: with `G_ENABLE_WRITE_PLANE`=false and the
+      software write pointer NEVER written (`CSR_WR_PTR_LOAD`=0), behaviour is
+      byte-identical to the legacy tied-to-`uploader_addr` (=0) write pointer —
+      the ring is permanently empty and the downloader issues NO read bursts
+      (`M_AXI_ARVALID` never asserts). `CSR_WR_PTR_ADDR` defaults to 0.
+
+  # ── Frame-aware VDMA frame-buffer specialization (DDR-P2.12) ─────────
+  # A VDMA frame buffer is a *disciplined use* of the linear byte ring, NOT a
+  # new datapath: the ring window [base, base + 2^`G_BUFFER_WIDTH`) is carved
+  # into N equal frame-buffer slots of FRAME_BYTES each (N-buffer rotation),
+  # and the consumer advances its read pointer only on whole-frame boundaries
+  # (tear-free handoff). These REQs pin down BOTH (a) what the ring guarantees a
+  # frame-buffer consumer at the byte-SEQUENCE level and (b) the INPUT-DOMAIN
+  # constraints a producer must honour for those guarantees to hold — because
+  # the IP itself is frame-AGNOSTIC (it has no SOF port and no notion of frame
+  # length), so a producer that breaks frame cadence or geometry silently
+  # corrupts the frame layout with no error signalled.
+  #
+  # Consumer: linux_zybo stereo pipeline (2x VmodCAM) swapping its Xilinx AXI
+  # VDMA for this IP (linux_zybo/docs/08_Epic_Plan_RouteRTL_Stereo.md, owner
+  # -approved 2026-08-20). The frame-buffer semantics below are the contract
+  # that swap depends on.
+  #
+  # Test geometry (sim/cocotb/tests/test_ddr_vdma_framebuf.py): ring = 4 KiB
+  # (`G_BUFFER_WIDTH`=12), N=4 buffers, FRAME_BYTES=1024, write plane on / read
+  # plane off (PS/HW reader drains via `CSR_RD_PTR_ADDR`) — the linux_zybo
+  # capture topology.
+  - id: DDR-REQ-600
+    kind: behavioral
+    desc: >-
+      N-BUFFER ROTATION. With the ring window carved into N equal FRAME_BYTES
+      slots (ring = N*FRAME_BYTES) and a conforming producer delivering exactly
+      FRAME_BYTES per frame, the write head `M_AXI_AWADDR` starts at the pool
+      base (SOF-aligned: the first accepted write of a run lands at slot 0) and
+      then sweeps the N frame-buffer slots in strict ascending round-robin —
+      slot k, k+1, … N-1, 0 — never skipping a slot, sustained across many ring
+      passes as the read side frees space. Robust to source bubbles
+      (`S_AXIS_VALID` deasserting) at frame starts: a stalled-but-complete frame
+      does not perturb the rotation.
+
+  - id: DDR-REQ-601
+    kind: behavioral
+    desc: >-
+      FRAME-GRANULAR TEAR-FREE DRAIN. A consumer that advances `CSR_RD_PTR_ADDR`
+      only in whole-FRAME_BYTES increments — never mid-frame — sustains lossless
+      ring rotation exactly as a byte-granular drain does: the write head
+      `M_AXI_AWADDR` keeps wrapping within the N-buffer pool and never escapes it
+      and never wedges. Because the reader releases only WHOLE frames, the ring's
+      SPSC no-overwrite invariant (DDR-REQ-001/002/500) is applied at frame
+      granularity — the writer's back-pressure lands on a frame boundary, so the
+      frame most-recently released to the reader is complete, never a torn splice
+      of two producer passes. Precondition (see DDR-REQ-603): the AXI write-burst
+      cap `G_MAX_BURST_LEN` must be ≤ FRAME_BYTES/beat, else one burst can span a
+      whole frame and back-pressure cannot land on a frame boundary.
+
+  - id: DDR-REQ-602
+    kind: negative
+    desc: >-
+      INPUT-DOMAIN — EXACT FRAME CADENCE. The IP is frame-agnostic: it commits
+      `S_AXIS_DATA` words to the ring in strict byte order with no notion of
+      frame length and no SOF/restart port. A producer therefore MUST deliver
+      EXACTLY FRAME_BYTES per frame. A RUNT frame (fewer than FRAME_BYTES) — or,
+      equivalently, a mid-frame SOF that restarts a buffer before it is full — is
+      OUTSIDE the input domain: the IP does not pad or re-align it, so it shifts
+      every subsequent frame base by the byte deficit and desynchronises the
+      N-buffer rotation. This is distinct from back-pressure/bubbles: a frame
+      that is merely stalled (`S_AXIS_VALID`=0 gaps) but eventually complete is
+      IN-domain and does not desync. The test proves the constraint is
+      load-bearing by driving one runt frame and observing the frame markers in
+      DDR land at non-FRAME_BYTES-aligned addresses.
+
+  - id: DDR-REQ-603
+    kind: negative
+    desc: >-
+      INPUT-DOMAIN — WHOLE-BUFFER GEOMETRY, NO PER-BURST ATOMICITY. The frame
+      -buffer contract (600–602) holds only when FRAME_BYTES divides the ring
+      2^`G_BUFFER_WIDTH` (an integral number N of whole slots). A FRAME_BYTES
+      that does not divide the ring is prohibited: a frame then straddles the
+      ring wrap and occupies two non-adjacent regions. Separately, consumers MUST
+      NOT assume per-burst buffer atomicity — because the IP is a linear byte
+      ring, a single `M_AXI_AWADDR` write burst MAY straddle a FRAME_BYTES slot
+      boundary; frame integrity is a property of the byte SEQUENCE (600/601), not
+      of AXI burst boundaries. The test proves both: with a dividing geometry the
+      write head crosses each FRAME_BYTES boundary at an aligned address, and it
+      exhibits at least one burst that straddles a slot boundary — the exact
+      limitation a consumer must design around.
+
+  - id: DDR-REQ-RST-1
+    kind: negative
+    desc: >-
+      While `RST_SYS` / `RST_DDR` are asserted, and throughout the reset-busy
+      settling window after deassertion, the IP issues no master traffic:
+      `M_AXI_ARVALID`, `M_AXI_AWVALID`, and `M_AXIS_VALID` all stay low.
+
+  - id: DDR-REQ-RST-2
+    kind: behavioral
+    desc: >-
+      After reset deassertion and a CDC settle window, the ring reports empty
+      across the clock-domain crossing (chip-empty), so no read is issued on an
+      unwritten ring — `M_AXI_ARVALID` never asserts.
+
+  - id: DDR-REQ-RST-3
+    kind: behavioral
+    desc: >-
+      After a reset applied mid-stream (during active read traffic) and then
+      deasserted, the IP recovers and resumes issuing read transactions
+      (`M_AXI_ARADDR`); with the write plane disabled, `M_AXI_AWVALID` stays low
+      throughout.
+
+  - id: DDR-REQ-RST-4
+    kind: negative
+    desc: >-
+      Under asymmetric reset deassertion (`RST_SYS` released before `RST_DDR`),
+      no read traffic is issued during the reset-busy window: `M_AXI_ARVALID`
+      stays low until both domains are out of reset and settled — the
+      cross-domain reset deassertion is safe.
+
+  - id: DDR-REQ-RST-5
+    kind: negative
+    desc: >-
+      A reset applied mid-stream, after the software-managed ring pointer has
+      been driven to a non-zero, wrapped position, fully clears the internal
+      pointer state: no `M_AXI_ARVALID` / `M_AXIS_VALID` during the reset-busy
+      window, and — with no new pointer CSR pulse after reset — the ring
+      behaves exactly like a cold, never-written ring (empty, no reads). The
+      pointer registers must never carry stale pre-reset position across the
+      reset boundary (DDR-T2.15 coverage gap, DDR-P2.9).
+    delegated_to:
+      - ref: DDR-T2.15
+        obligation: pointer registers must not carry stale pre-reset position across reset
+
+  - id: DDR-REQ-RST-6
+    kind: negative
+    desc: >-
+      A runtime `RST_SYS` pulse after init, with `RST_DDR` held low, re-enters
+      the endpoint FIFO reset-busy window (`pipeBusyDdr` high). On every
+      `CLK_DDR` cycle of that window both `uploader_cs` and `downloader_cs`
+      stay low, including the first cycle `pipeBusyDdr` rises. After
+      `pipeBusyDdr` falls, both stay low for the full reset-init timeout
+      before either is released again.
+
+  # ── Idle flush of a partial DDR word (DDR-T2.24) ─────────────────────────
+  # One DDR word holds C_MSGS_PER_WORD = G_DDR_DATA_WIDTH / G_USER_DATA_WIDTH
+  # messages (the ratio: 4 at 128-bit, 8 at 256-bit). A word with fewer
+  # messages waits in the write path until the producer goes idle; the idle
+  # flush then completes it with zero messages so it commits.
+  #
+  # Internal timers and thresholds whose arrival phase belongs to the input
+  # domain (an accepted write may land on any cycle relative to them). Found by
+  #   grep -n -E "constant C_[A-Z_]*(THRES|TIMEOUT|WAIT|MIN_BURST|IDLE|CYCLES)" rtl/*.vhd rtl/*/*.vhd
+  # at 006615e:
+  #   * ddr_fifo_intf C_IDLE_FLUSH_THRES = 128 CLK_SYS cycles (the idle flush):
+  #     DDR-REQ-FLUSH-2, swept at the trigger cycle and one cycle before and after.
+  #   * burstw_setter C_MIN_BURST = 15 CLK_DDR cycles (a write burst starts
+  #     with fewer than 16 words after this wait); its words are already whole
+  #     DDR words, so a producer write cannot split one. Swept by
+  #     test_ddr_p3_52_write_threshold_sweep::burst_wait_sweep (DDR-P3.52): one
+  #     more word reaches the FIFO on wait cycle 14, 15, the latch cycle and the
+  #     cycle after, for w = 1..15 words waiting (DDR-REQ-212).
+  #   * burstr_setter C_MIN_BURST = 15 CLK_DDR cycles (read side, the same wait
+  #     for read bursts); not on the producer path. Not swept by a test.
+  #   * ddr_stream_axi / ddr_stream_avmm C_RESET_INIT_TIMEOUT = 64 (endpoint FIFO
+  #     reset-busy window): writes during it are covered by DDR-REQ-RST-*.
+  #   * ddr_fifo_intf C_FIFO_PROG_FULL_THRES / C_FIFO_PROG_EMPTY_THRES (FIFO
+  #     fill thresholds): a write against a full FIFO is held by `S_AXIS_READY`;
+  #     the pad under full is DDR-T2.14's case. The upload FIFO's prog-full
+  #     output is read by nothing, so `S_AXIS_READY` falls at full, not at
+  #     C_FIFO_PROG_FULL_THRES. Swept by
+  #     test_ddr_p3_52_write_threshold_sweep::fifo_fill_edge_sweep (DDR-P3.52):
+  #     monitor the FIFO level and prog-full flag one word below, at and one word
+  #     above the threshold. Also monitor the full falling edge. Both sweeps
+  #     place the release at -2..+2 CLK_SYS cycles from the idle-flush deadline
+  #     with a partial word waiting (DDR-REQ-003).
+  #   * ddr_stream_pkg C_BURST_WR_TIMEOUT_RATIO, C_BURST_RD_TIMEOUT_RATIO,
+  #     C_MIN_BURST_WR_WIDTH, C_MIN_BURST_RD_WIDTH: declared, used by no RTL
+  #     file (grep over rtl/ finds no user outside ddr_stream_pkg.vhd).
+
+  - id: DDR-REQ-FLUSH-1
+    kind: behavioral
+    desc: >-
+      IDLE FLUSH. When fewer than C_MSGS_PER_WORD accepted messages
+      (`S_AXIS_VALID`=1 & `S_AXIS_READY`=1 on `CLK_SYS`) wait in a partial DDR
+      word and no further write is accepted for C_IDLE_FLUSH_THRES (128)
+      `CLK_SYS` cycles, the IP commits that word completed with zero messages:
+      `WR_COMMIT_ADDR` covers it, its bytes on `M_AXI_WDATA` are the waiting
+      messages followed by zero messages, and the read side (`M_AXIS_DATA`,
+      `M_AXIS_VALID`) returns only the accepted messages, never the zeros.
+
+  - id: DDR-REQ-FLUSH-2
+    kind: behavioral
+    desc: >-
+      INPUT DOMAIN. An accepted write (`S_AXIS_VALID`=1 & `S_AXIS_READY`=1)
+      may arrive on ANY `CLK_SYS` cycle relative to the idle flush: before it,
+      on the cycle the idle threshold is reached (the flush-trigger cycle), and
+      one cycle before and after it, with any number p = 1 .. C_MSGS_PER_WORD-1
+      of messages waiting, at every supported ratio (`G_DDR_DATA_WIDTH` 128 and
+      256 with `G_USER_DATA_WIDTH` 32). It may also arrive at either write-path
+      threshold (DDR-P3.52): a DDR word may reach the upload FIFO on any
+      `CLK_DDR` cycle of the burst-start wait (DDR-REQ-212), and the idle flush
+      may fall due within 2 `CLK_SYS` cycles of the upload FIFO's fill edge, at
+      its prog-full level or at full with `S_AXIS_READY` low (DDR-REQ-003). The
+      IP accepts such a write as any other and DDR-REQ-FLUSH-3 and
+      DDR-REQ-FLUSH-4 hold for it.
+
+  - id: DDR-REQ-FLUSH-3
+    kind: negative
+    desc: >-
+      No accepted message is lost or duplicated and no zero message reaches the
+      read side: for any write timing in the DDR-REQ-FLUSH-2 domain, the
+      sequence on `M_AXIS_DATA` (`M_AXIS_VALID`=1 & `M_AXIS_READY`=1) is exactly
+      the sequence of accepted `S_AXIS_DATA` values, in order. Checked with
+      distinct non-zero message values, so a loss, a duplicate or a leaked zero
+      changes the sequence.
+
+  - id: DDR-REQ-FLUSH-4
+    kind: negative
+    desc: >-
+      No extra DDR word: after N accepted messages followed by one idle flush,
+      `WR_COMMIT_ADDR` advances by exactly ceil(N / C_MSGS_PER_WORD) DDR words,
+      and no whole DDR word of zero messages is committed (the zeros of a flush
+      only complete a word that holds at least one accepted message). When the
+      flush falls due while accepted messages are held off by a full upload
+      FIFO, the messages that landed before it are one flushed group and the
+      held messages the next; each group of n messages commits exactly
+      ceil(n / C_MSGS_PER_WORD) words.
+
+  - id: DDR-REQ-FLUSH-5
+    kind: negative
+    desc: >-
+      RATIO 1. When `G_USER_DATA_WIDTH` = `G_DDR_DATA_WIDTH` (C_MSGS_PER_WORD
+      = 1), every accepted message fills one DDR word, so no word is ever
+      partial and the idle flush never runs: with no accepted message, no W
+      beat is offered (`M_AXI_WVALID` stays 0) and `WR_COMMIT_ADDR` does not
+      move, however long the input stays idle. After N accepted messages and
+      any idle time, exactly N W beats are written, `WR_COMMIT_ADDR` advances
+      by exactly N DDR words, the ring holds exactly the N messages, and
+      `M_AXIS_DATA` returns exactly the N messages in order (DDR-T2.26).

@@ -1,0 +1,4 @@
+{
+  "before": "  h2c_o.AWVALID <= m0_axi_awvalid_r;",
+  "after": "  h2c_o.AWVALID <= m0_axi_awvalid_r or not arstn_i;  -- MUTANT (DDR-P3.52): AWVALID high while RST_DDR is high"
+}
