@@ -92,7 +92,7 @@ license: MIT
 # Before, the pad count was a null vector at ratio 1, so the flush wrote pad
 # words to DDR with no input and held S_AXIS_READY low. Found during the Vega
 # integration at 128/128 (RTL-T2.389); DDR-REQ-FLUSH-5 states the ratio domain.
-version: "0.3.10"
+version: "0.3.11"
 
 hdl:
   # AXI is the v1 TOP. AVMM ships alongside it (DDR-P3.1, 2026-05-15)
