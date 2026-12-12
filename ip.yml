@@ -92,7 +92,7 @@ license: MIT
 # Before, the pad count was a null vector at ratio 1, so the flush wrote pad
 # words to DDR with no input and held S_AXIS_READY low. Found during the Vega
 # integration at 128/128 (RTL-T2.389); DDR-REQ-FLUSH-5 states the ratio domain.
-version: "0.3.11"
+version: "0.3.12"
 
 hdl:
   # AXI is the v1 TOP. AVMM ships alongside it (DDR-P3.1, 2026-05-15)
@@ -257,3 +257,15 @@ build:
 
 # Per-IP requirements file (boundary-only contracts).
 requirements: requirements.yml
+
+# What the public repository holds beyond the IP itself (rr pkg manifest; TIC-P1.200).
+release:
+  examples: [example]
+  docs: [docs/CSR_CONTRACT.md, docs/de25_agilex5_bringup.md]
+  extra:
+    - {path: .gitattributes, reason: checkout settings of the public repository}
+    - {path: .gitignore, reason: ignore rules of the public repository}
+    - {path: constraints, reason: timing and CDC constraints the targets read}
+    - {path: ip.lock, reason: locked dependency versions}
+    - {path: sim, reason: simulation models and test mutants}
+    - {path: targets, reason: build targets of the IP}

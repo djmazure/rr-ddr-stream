@@ -4,7 +4,7 @@
 Facts verified against `256631b` on 2026-10-20.
 
 <!-- rr:fdd:generated:begin -->
-<!-- rr:fdd:inputs sha256:f375b3e556a4fe5e -->
+<!-- rr:fdd:inputs sha256:2435d0f0275fc662 -->
 <!-- rr:fdd:projection v3 -->
 > Machine-owned block — scaffolded by `rr fdd init`, refreshed by
 > `rr fdd generate`. Do not edit inside the markers;

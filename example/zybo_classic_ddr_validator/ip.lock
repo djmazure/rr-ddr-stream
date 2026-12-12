@@ -1,8 +1,8 @@
 version: 1
 _meta:
   generated_by: rr pkg install
-  sdk_commit: 807beb08e1b9
-  resolver_version: 5.7.0
+  sdk_commit: a5e4642ba
+  resolver_version: 5.8.1
   source: mixed
 enclustra/en_cl_fix_resize:
   resolved_version: HEAD
@@ -54,7 +54,7 @@ local/ddr_stream_axi:
   - libs/local/ddr_stream_axi/rtl/uploader.vhd
   - libs/local/ddr_stream_axi/rtl/ddr_stream_axi.vhd
   file_hashes:
-    libs/local/ddr_stream_axi/rtl/ddr_stream_pkg.vhd: 3f1e758a5b6daaed839b0806bd1154985e80b4e0fd1baaef977b1562bbeefc7d
+    libs/local/ddr_stream_axi/rtl/ddr_stream_pkg.vhd: 101afcd82823e642e70666bd2d1dc9ba3e3d576b695ffd48d3a0df471aaff7d0
     libs/local/ddr_stream_axi/rtl/support/functions_pkg.vhd: bf22ad044dd3ec7cb895f1ada1770d2d93a6ecfc9c5d5e48e96543f0f585d7fc
     libs/local/ddr_stream_axi/rtl/support/ddr_sync_cdc.vhd: ff6ab942edd5b69ff6550a6cac4f8bc035bf4b89e2b11cc908e46c5d19cd11d5
     libs/local/ddr_stream_axi/rtl/support/rr_fifo_async_mixed.vhd: bf290f4ad095933b58b2158672fa4c2e6418acf3d0fc3394e60898552ee119c7
@@ -110,7 +110,7 @@ local/ddr_stream_axi:
     kind: sdc
     ref: ddr_stream_axi
   requirements: libs/local/ddr_stream_axi/requirements.yml
-  content_hash: sha256:96bcb47a8c26721c6e5ce885c81d59911117cf039cd2f0340ad33ec15a36e114
+  content_hash: sha256:82d4777089f61c288b92c03fc98469d622b710a4b64e7836faaf331a1e794399
   local_source: ../..
 open-logic/olo_base_fifo_async:
   resolved_version: 4.4.1
